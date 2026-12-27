@@ -5,6 +5,7 @@ appears at its start, so background conversation is ignored.
 """
 import collections
 import difflib
+import os
 import queue
 import time
 
@@ -24,7 +25,7 @@ MAX_BLOCKS = 500            # ~15 s maximum per sentence
 FOLLOW_UP_SECONDS = 0       # seconds to keep listening without the wake word (0 = off)
 WAKE_SIMILARITY = 0.7       # how close a heard word must be to "jarvis"
 ECHO_SIMILARITY = 0.75      # how close a sentence must be to our last reply
-DEBUG = True                # print everything that is heard
+DEBUG = os.environ.get("JARVIS_DEBUG", "1") != "0"   # print everything heard
 
 
 def flush(audio_q):
