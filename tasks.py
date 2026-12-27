@@ -1,10 +1,12 @@
 """Tasks the assistant runs locally, without asking the language model.
 
-Every task is a fixed, allow-listed action. Nothing here executes arbitrary
-commands, so a transcription mistake cannot run something unintended.
+Every task is a fixed action or opens an app from the allow-list or the Windows
+Start menu. Spoken text is never run as a command.
 Trigger words work in English and Spanish; replies follow JARVIS_LANG.
 """
 import ast
+import difflib
+import json
 import operator
 import os
 import re
@@ -19,7 +21,7 @@ from config import PROFILE, SAY, now
 
 NOTES_FILE = os.path.expanduser("~/jarvis-notes.txt")
 
-# Only these apps can be opened by voice: name -> (spoken aliases, URL or program)
+# Shortcuts checked before the Windows Start menu: name -> (spoken aliases, URL or program)
 APPS = {
     "Spotify": (["spotify"], "https://open.spotify.com"),
     "WhatsApp": (["whatsapp"], "https://web.whatsapp.com"),
@@ -86,12 +88,65 @@ def normalize(text, keep_math=False):
     return re.sub(r"\s+", " ", text).strip()
 
 
+def _windows_exe(name, path):
+    """Find a Windows program from WSL, even when PATH lacks the Windows folders."""
+    return shutil.which(name) or (path if os.path.exists(path) else None)
+
+
+CMD = _windows_exe("cmd.exe", "/mnt/c/Windows/System32/cmd.exe")
+EXPLORER = _windows_exe("explorer.exe", "/mnt/c/Windows/explorer.exe")
+POWERSHELL = _windows_exe(
+    "powershell.exe",
+    "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe")
+
+
+def _start_menu_apps():
+    """Return {normalized name: (name, AppID)} for the Windows Start menu."""
+    if not POWERSHELL:
+        return {}
+    script = ("[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
+              "Get-StartApps | ConvertTo-Json")
+    try:
+        result = subprocess.run(
+            [POWERSHELL, "-NoProfile", "-Command", script], cwd="/mnt/c",
+            capture_output=True, encoding="utf-8", errors="ignore", timeout=30)
+        entries = json.loads(result.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return {}
+    if isinstance(entries, dict):
+        entries = [entries]
+    return {normalize(e["Name"]): (e["Name"], e["AppID"]) for e in entries
+            if not re.search(r"uninstall|desinstalar", normalize(e["Name"]))}
+
+
+def _open_from_start_menu(words):
+    """Open the Start menu app named after the open verb. Return its name or None."""
+    wanted = " ".join(words[1:])
+    wanted = re.sub(r"^(?:(?:the|my|el|la|mi) )+", "", wanted)
+    if len(wanted) < 3:
+        return None
+    apps = _start_menu_apps()
+    if wanted in apps:
+        found = wanted
+    else:
+        partial = sorted((n for n in apps
+                          if re.search(rf"\b{re.escape(wanted)}\b", n)), key=len)
+        close = partial or difflib.get_close_matches(wanted, list(apps), 1, 0.8)
+        if not close:
+            return None
+        found = close[0]
+    name, app_id = apps[found]
+    _launch("shell:AppsFolder\\" + app_id)
+    return name
+
+
 def _launch(target):
     """Open a URL or program: via Windows when on WSL, via xdg-open on Linux."""
     is_url = target.startswith("http")
-    if shutil.which("cmd.exe"):
-        cmd = (["explorer.exe", target] if is_url
-               else ["cmd.exe", "/c", "start", "", target])
+    use_explorer = is_url or target.startswith("shell:")
+    if CMD:
+        cmd = ([EXPLORER, target] if use_explorer
+               else [CMD, "/c", "start", "", target])
         cwd = "/mnt/c"
     elif is_url:
         cmd, cwd = ["xdg-open", target], None
@@ -243,5 +298,6 @@ def run_task(text, speak):
         _launch(app[1])
         return SAY["opening"].format(app=app[0])
     if words[0] in STRONG_OPEN_VERBS:
-        return SAY["unknown_app"]
+        name = _open_from_start_menu(words)
+        return SAY["opening"].format(app=name) if name else SAY["unknown_app"]
     return None
